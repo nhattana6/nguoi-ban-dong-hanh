@@ -173,36 +173,10 @@ function openClaude({ model, system, messages, signal }) {
     : anthropic().messages.stream(body, { signal });
 }
 
-// STT hay nghe "cô" thành "tôi". AI vừa mời nghe kể chuyện mà lời đáp là "Tôi có thể kể chuyện…" thì thật ra là "Cô có thể kể chuyện…".
-// Sửa ngay ở đây vì AI đọc lời dặn rồi vẫn nhờ ngược người dùng kể. AI vừa nhờ người dùng kể thì giữ nguyên.
-const OFFERS_STORY = /nghe (cháu|em) kể|nghe (kể )?chuyện|(cháu|em) kể.* nghe/iu;
-const ASKS_USER_STORY = /kể (cho )?(cháu|em) nghe|(bác|ông|bà|cô|chú|anh|chị) kể/iu;
-// Thay bằng "cháu … kể cho tôi nghe" chứ không phải "cô", kẻo Claude tưởng người dùng tự xưng "cô" rồi đổi cách gọi.
-const fixMisheard = (text, before) => {
-  if (!OFFERS_STORY.test(before) || ASKS_USER_STORY.test(before)) return text;
-  const self = /(^|[^\p{L}])em (kể|nghe)/iu.test(before) ? "em" : "cháu";
-  return text.replace(/(^|[^\p{L}])(t)ôi có thể kể(?! cho)/giu, (_, lead, t) => `${lead}${t === "T" ? self[0].toUpperCase() + self.slice(1) : self} có thể kể cho tôi nghe`);
-};
-
-// AI hay đổi được nửa chừng: gọi "anh" mà vẫn xưng "cháu". Nhắc thật ngắn ngay cạnh lời người nói tự xưng "anh", "chị" thì nó mới đổi đủ.
-// Chỉ nhắc khi khá chắc là tự xưng: không phải "anh nhà", "chị ấy", "anh Ba", "các anh", và trong câu không có "tôi", "bác", "ông", "bà"… Không chắc thì thôi, đã có lời dặn lo.
-// Ghi chú gắn cố định vào đúng tin đó, nên các lượt sau vẫn dùng lại được cache.
-const OTHER_SELF = /(?<!\p{L})(tôi|tui|mình|bác|ông|bà|cô|chú)(?!\p{L})/iu;
-const SELF_ELDER = /(?<!\p{L})(?<!(?:các|mấy|hai|ba|những|người|cái|ông|thằng|con|với|của|nhờ|gặp|nhớ|thương) )([Aa]nh|[Cc]hị)(?= \p{Ll})(?! (?:nhà|ấy|em|kia|đó|hàng|họ|gái|trai|cả|hai|ba|tư|năm|sáu|bảy|tám|chín|út|bạn|chồng|vợ|dâu|rể|ta|chàng|hùng)(?!\p{L}))/u;
-const elderNote = (text) => {
-  const m = !OTHER_SELF.test(text) && text.match(SELF_ELDER);
-  return m ? ` (Gọi "${m[1].toLowerCase()}", xưng "em".)` : "";
-};
-
 // Lịch sử từ trình duyệt → messages của Claude. Tin đầu tiên phải là của người dùng, mà AI lại là bên chào trước.
 // Tin của AI có `cut` (câu đang nói thì bị ngắt): ghi chú vào đầu lời người dùng ngay sau đó, để AI không bắt chước mà đọc ghi chú thành tiếng.
 function toClaudeMessages(history, lang) {
-  let cut = "", said = ""; // said: lời AI ngay trước đó
-  const hear = (m) => {
-    const text = m.text.trim(), before = said;
-    said = m.role === "user" ? "" : text;
-    return m.role === "user" && lang !== "en" ? fixMisheard(text, before) : text;
-  };
+  let cut = "";
   const note = (m, text) => {
     const before = cut;
     cut = m.role !== "user" && typeof m.cut === "string" ? m.cut.replace(/["()\s]+/g, " ").trim().slice(0, 300) : "";
@@ -212,7 +186,7 @@ function toClaudeMessages(history, lang) {
   const list = (Array.isArray(history) ? history : [])
     .filter((m) => m && typeof m.text === "string" && m.text.trim())
     .slice(-MAX_HISTORY)
-    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: note(m, hear(m).slice(0, MAX_TURN_CHARS)) + (m.role === "user" && lang !== "en" ? elderNote(m.text) : "") }));
+    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: note(m, m.text.trim().slice(0, MAX_TURN_CHARS)) }));
   if (list.length && list[0].role === "assistant") list.unshift({ role: "user", content: "(Bắt đầu cuộc trò chuyện)" });
   return list;
 }
@@ -313,7 +287,7 @@ async function runTurn({ lang, region, brain, personaName, userName, address, hi
       add(firstMessage(who));
     } else {
       const split = sentenceSplitter();
-      const stream = open({ model: LLMS[brain] || LLMS.fast, system: buildSystemPrompt({ ...who, region, callId }), messages, signal: sig });
+      const stream = open({ model: LLMS[brain] || LLMS.fast, system: buildSystemPrompt({ ...who, region }), messages, signal: sig });
       let first = true;
       for await (const ev of stream) {
         if (ev.type === "content_block_start" && ev.content_block.type === "thinking") log("Claude đang suy nghĩ trước khi trả lời (lượt này sẽ chậm hơn)");

@@ -627,22 +627,11 @@ test("lời dặn có giờ Việt Nam dù máy chủ chạy giờ quốc tế",
   assert.match(buildSystemPrompt({ lang: "vi", personaName: "Mai", address: "bác", region: "nam" }), /Bây giờ ở Việt Nam là \d+ giờ/);
 });
 
-test("lời dặn kể chuyện: không soạn sẵn chuyện nào, hỏi thích gì trước; đủ lời ru và bài của đúng miền đứng đầu", () => {
-  const { buildSystemPrompt } = require("../prompts.js");
-  const p = (region) => buildSystemPrompt({ lang: "vi", personaName: "Mai", address: "bác", region });
-  for (const x of ["Cây khế", "cây khế", "Cóc kiện trời", "Rùa và thỏ", "Lang Liêu"]) assert.ok(!p("trung").includes(x), x);
-  for (const x of ["thích nghe chuyện về gì", "cháu tự chọn một chuyện", "Đi qua nhà bạn", "Ầu ơ, ví dầu", "Ru em em ngủ", "Con cò mà đi ăn đêm"]) assert.ok(p("trung").includes(x), x);
-  assert.ok(p("trung").indexOf("Ru em em ngủ") < p("trung").indexOf("Ầu ơ, ví dầu"));
-  assert.ok(p("nam").indexOf("Ầu ơ, ví dầu") < p("nam").indexOf("Ru em em ngủ"));
-  assert.ok(!/undefined|\$\{/.test(p("bac") + p("trung")));
-  assert.ok(new Set(Array.from({ length: 60 }, (_, i) => buildSystemPrompt({ lang: "vi", address: "bác", callId: "cuoc-" + i }).match(/thử đề tài "(.+?)"/)[1])).size > 3); // mỗi cuộc một đề tài
-  assert.equal(buildSystemPrompt({ lang: "vi", address: "bác", callId: "x" }), buildSystemPrompt({ lang: "vi", address: "bác", callId: "x" })); // trong một cuộc thì giữ nguyên để dùng lại cache
-});
-
-test("lời dặn sửa từ phiên 9 và 10: ai kể cho ai, câu ca dao, gọi cháu, roi vọt, chữ lạ", () => {
+test("lời dặn sửa từ phiên 9 và 10: gọi cháu, roi vọt, chữ lạ, không gài sẵn chuyện kể hay lời ru", () => {
   const { buildSystemPrompt } = require("../prompts.js");
   const p = buildSystemPrompt({ lang: "vi", personaName: "Mai", address: "chị", region: "trung" });
-  for (const x of ["Phân biệt ai kể cho ai. Em vừa mời chị", "bay từ cửa phủ bay ra cánh đồng", "không tự thêm nội, ngoại", "dùng roi", "Nằm mì", "Có ghi chú bị ngắt lời"]) assert.ok(p.includes(x), x);
+  for (const x of ["không tự thêm nội, ngoại", "dùng roi", "Nằm mì", "Đi qua nhà bạn", "Đổi thì đổi cả hai chữ cùng lúc"]) assert.ok(p.includes(x), x);
+  assert.doesNotMatch(p, /ầu ơ|lời ru|hát ru|cổ tích/i);
   assert.ok(!/undefined|\$\{/.test(p + buildSystemPrompt({ lang: "en", personaName: "Mai" })));
 });
 
@@ -707,34 +696,4 @@ test("lời dặn: mặc định xưng cháu gọi bác, và đổi theo cách n
   assert.match(p, /họ xưng "anh" thì gọi là "anh"/);
   assert.doesNotMatch(p, /Giữ cách xưng hô này suốt|Luôn gọi đúng là/); // không được mâu thuẫn với việc đổi xưng hô
   assert.doesNotMatch(p, /undefined/);
-});
-
-test('nghe nhầm "cô" thành "tôi" sau khi AI mời nghe kể chuyện: sửa lại trước khi gửi cho Claude', () => {
-  const { toClaudeMessages } = require("../voice-pipeline.js");
-  const heard = (ai, user, lang = "vi") => toClaudeMessages([{ role: "agent", text: ai }, { role: "user", text: user }], lang).at(-1).content;
-  const say = "À, tôi có thể kể một câu chuyện bầy cừu và con sói.";
-  for (const ai of ["Dạ, bác có muốn nghe cháu kể chuyện không ạ?", "Để cháu kể chuyện cho bác nghe nhé?", "Dạ, bác thích nghe chuyện về gì ạ?"])
-    assert.equal(heard(ai, say), "À, cháu có thể kể cho tôi nghe một câu chuyện bầy cừu và con sói.", ai);
-  assert.equal(heard("Bác có muốn nghe cháu kể chuyện không ạ?", "Tôi có thể kể chuyện vui."), "Cháu có thể kể cho tôi nghe chuyện vui.");
-  assert.equal(heard("Anh có muốn nghe em kể chuyện không ạ?", "Tôi có thể kể chuyện vui."), "Em có thể kể cho tôi nghe chuyện vui.");
-  // Người dùng muốn tự kể thật: giữ nguyên
-  for (const ai of ["Bác kể cháu nghe chuyện hồi nhỏ ở quê nhé.", "Bác có chuyện gì vui kể cho cháu nghe không ạ?", "Hôm nay bác thấy trong người thế nào ạ?"])
-    assert.equal(heard(ai, say), say, ai);
-  assert.equal(heard("Bác có muốn nghe cháu kể chuyện không ạ?", "Để tôi kể cho cô nghe."), "Để tôi kể cho cô nghe.");
-});
-
-test("người nói tự xưng anh, chị: nhắc xưng em, chỉ gắn vào đúng tin đó, không nhắc khi là người khác", () => {
-  const { toClaudeMessages } = require("../voice-pipeline.js");
-  const list = [{ role: "user", text: "Anh muốn nghe thơ." }, { role: "agent", text: "Dạ, anh nghe nhé." }, { role: "user", text: "Thanh long ngon." }];
-  assert.deepEqual(toClaudeMessages(list, "vi").map((m) => m.content), ['Anh muốn nghe thơ. (Gọi "anh", xưng "em".)', "Dạ, anh nghe nhé.", "Thanh long ngon."]);
-  assert.equal(toClaudeMessages(list, "en")[0].content, "Anh muốn nghe thơ.");
-  const noted = (text) => / \(Gọi /.test(toClaudeMessages([{ role: "user", text }], "vi")[0].content);
-  for (const x of ["Ờ, anh muốn, anh muốn nghe một cái tin tức", "Chị đau ngực quá.", "Thế kể cho anh một cái chuyện"]) assert.ok(noted(x), x);
-  for (const x of ["Anh nhà tôi mới đi câu về.", "Anh Ba mới qua chơi.", "Chị ấy khỏe rồi.", "Mấy anh em ngồi chơi.", "Nhớ anh hai quá.", "Tôi gọi cho anh rồi.", "Kể chuyện hai anh em đi."]) assert.ok(!noted(x), x);
-});
-
-test("lời dặn sửa từ phiên 12: xin chuyện mới thì bỏ chuyện cũ, kể đủ, đổi xưng hô cả hai chữ", () => {
-  const { buildSystemPrompt } = require("../prompts.js");
-  const p = buildSystemPrompt({ lang: "vi", personaName: "Mai", address: "bác", region: "trung" });
-  for (const x of ["bỏ hẳn chuyện cũ", "Chuyện vui cũng phải có đoạn kết", "Đổi thì đổi cả hai chữ cùng lúc"]) assert.ok(p.includes(x), x);
 });
