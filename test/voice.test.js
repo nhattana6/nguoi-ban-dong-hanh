@@ -72,6 +72,7 @@ test("mở phiên: trả về địa chỉ STT, không lộ API key", async () =
   assert.ok(!t.includes("SECRET"));
   const u = new URL(JSON.parse(t).sttUrl);
   assert.equal(u.searchParams.get("commit_strategy"), "turn_prediction");
+  assert.equal(u.searchParams.get("eager_end_of_turn_threshold"), "0.4");
   assert.equal(u.searchParams.get("token"), "tok");
 });
 
@@ -99,7 +100,7 @@ test("ghi thời gian từng lượt ra CSV, không ghi nội dung, chặn dữ 
     const out = fs.readFileSync(file, "utf8"), rows = out.trim().split("\n").map((l) => l.split(","));
     assert.equal(rows.length, 4);
     assert.ok(rows.every((r) => r.length === 18));
-    assert.deepEqual(rows[1].slice(2), [callId, "1", "nam", "claude-sonnet-5-6", "5000", "1000", "300", "1300", "900", "2500", "300", "2", V.TTS_MODEL, "40", "25", "90"]);
+    assert.deepEqual(rows[1].slice(2), [callId, "1", "nam", "claude-sonnet-5-5", "5000", "1000", "300", "1300", "900", "2500", "300", "2", V.TTS_MODEL, "40", "25", "90"]);
     assert.deepEqual(rows[2].slice(6, 14), Array(8).fill(""));
     assert.deepEqual(rows[3].slice(6, 14), Array(8).fill(""));
     assert.ok(!out.includes("BÍ MẬT"));
@@ -125,13 +126,13 @@ test("trả lời theo đúng thứ tự câu dù TTS câu đầu chậm hơn", 
   assert.equal(Buffer.from(l[0].audio, "base64").toString(), "mp3:Dạ, cháu nghe đây ạ.");
   assert.equal(l[0].rate, 24000);
   const { body } = state.claude[0];
-  assert.equal(body.model, "claude-sonnet-5-6");
+  assert.equal(body.model, "claude-sonnet-5-5");
   assert.equal(body.messages[0].role, "user");
   assert.equal(body.messages.at(-1).content, "Chào cháu");
 });
 
-test("Sonnet 5.6 và Opus 5.6 bật chuyển mô hình dự phòng khi bị từ chối", async () => {
-  for (const [brain, model] of [["fast", "claude-sonnet-5-6"], ["smart", "claude-opus-5-6"]]) {
+test("Sonnet 5.5 và Opus 5.5 bật chuyển mô hình dự phòng khi bị từ chối", async () => {
+  for (const [brain, model] of [["fast", "claude-sonnet-5-5"], ["smart", "claude-opus-5-5"]]) {
     await lines(await post("/api/voice-turn", { brain, history: hello }));
     assert.equal(state.claude.at(-1).body.model, model);
     assert.equal(state.claude.at(-1).body.fallbacks, "default");
@@ -389,6 +390,81 @@ test("người dùng nói tiếp thật: chờ hết câu, trả lời gộp đ�
   c.stop();
 });
 
+// ---------- Soạn trước: STT báo sớm là có vẻ đã nói xong ----------
+test("soạn trước: báo sớm thì hỏi Claude ngay nhưng chưa phát; chốt đúng câu đó thì dùng luôn, không hỏi lại", async () => {
+  const { c, sent, said, modes, lat } = fakeTalk(answer);
+  c.lastSpeech = performance.now();
+  c._eager("Bà ăn cơm rồi con ạ");
+  await wait(150);
+  assert.deepEqual([sent.length, said, modes, c.history], [1, [], [], []]);
+  assert.deepEqual(sent[0], [{ role: "user", text: "Bà ăn cơm rồi con ạ" }]);
+  c._eager("Bà ăn cơm rồi con ạ."); // chỉ khác dấu câu
+  c._partial("Bà ăn cơm rồi con ạ.");
+  c._committed("Bà ăn cơm rồi con ạ.");
+  await wait(500);
+  assert.deepEqual([sent.length, said], [1, ["Một.", "Hai."]]);
+  assert.deepEqual(c.history.map((m) => m.text), ["Bà ăn cơm rồi con ạ.", "Một. Hai."]);
+  const d = lat[0];
+  assert.equal(d.claude + d.tts, 0, "Claude làm xong trước lúc chốt câu thì không tính là phải chờ");
+  assert.ok(Math.abs(d.total - (d.stt + d.resend + d.claude + d.tts + d.other)) < 1);
+  c.stop();
+});
+
+test("soạn trước: người dùng nói tiếp thì bỏ bản soạn, chỉ trả lời câu đầy đủ", async () => {
+  const { c, sent, said } = fakeTalk((n, send) => { send("sentence", `Trả lời ${n}.`); send("done"); });
+  c._eager("Bà thì");
+  const first = c.draft;
+  c._partial("Bà thì đêm qua");
+  assert.ok(first.abort.signal.aborted);
+  assert.equal(c.draft, null);
+  c._committed("Bà thì đêm qua không ngủ được.");
+  await wait(400);
+  assert.deepEqual(sent.map((h) => h.at(-1).text), ["Bà thì", "Bà thì đêm qua không ngủ được."]);
+  assert.deepEqual(said, ["Trả lời 2."]);
+  c.stop();
+  // Chốt khác chữ mà không có chữ nghe dở nào ở giữa: cũng không dùng bản soạn trước.
+  const b = fakeTalk((n, send) => { send("sentence", `Trả lời ${n}.`); send("done"); });
+  b.c._eager("Bà ăn cơm rồi không?");
+  b.c._committed("Bà ăn cơm rồi con ạ.");
+  await wait(300);
+  assert.deepEqual([b.sent.length, b.said], [2, ["Trả lời 2."]]);
+  b.c.stop();
+});
+
+test("soạn trước: bản soạn bị lỗi thì hỏi lại bình thường", async () => {
+  const { c, sent, said, failed } = fakeTalk((n, send) => (n === 1 ? send("error") : answer(n, send)));
+  c._eager("Tôi đau đầu");
+  await wait(30);
+  c._committed("Tôi đau đầu.");
+  await wait(500);
+  assert.deepEqual([sent.length, said, failed], [2, ["Một.", "Hai."], []]);
+  c.stop();
+});
+
+test("soạn trước: không làm khi AI đang nghĩ hoặc đang nói, khi nghe tiếng vọng hay tiếng ngập ngừng; dừng cuộc gọi thì hủy", async () => {
+  const { c, sent } = fakeCall();
+  c._eager("Ừm");
+  c.said = "Hôm nay bác ăn cơm chưa ạ?"; c.quietAt = performance.now();
+  c._eager("hôm nay bác ăn cơm chưa");
+  assert.equal(sent.length, 0);
+  c._eager("bác ăn rồi");
+  assert.equal(sent.length, 1);
+  c._committed("bác ăn rồi");
+  assert.equal(sent.length, 1);
+  c._eager("bác ăn rồi nhé");
+  assert.equal(sent.length, 1);
+  c.stop();
+  const b = fakeCall();
+  b.c._eager("bác ăn rồi");
+  const { signal } = b.c.draft.abort;
+  b.c.stop();
+  assert.ok(signal.aborted);
+  const talk = await speakingCall(TWO);
+  talk.c._eager("Bác ở nhà một mình");
+  assert.equal(talk.sent.length, 0);
+  talk.c.stop();
+});
+
 test("tiếng đệm lẻ (Ừ, Dạ) khi AI đang nghĩ: không hủy câu trả lời, không hiện lên màn hình", () => {
   const { c, sent } = fakeCall(), shown = [];
   c.on.caption = (t) => shown.push(t);
@@ -467,10 +543,10 @@ test("đo độ trễ: tính cả đoạn nói nhỏ, bỏ tiếng ồn sau câu
   c.stop();
 });
 
-test("Sonnet 5.6 và Opus 5.6 không gửi lệnh tắt suy nghĩ (API sẽ từ chối), chỉ dùng effort thấp", async () => {
-  for (const brain of ["fast", "smart"]) {
+test("Sonnet 5.5 tắt suy nghĩ; Opus 5.5 không gửi lệnh tắt (API sẽ từ chối), chỉ dùng effort thấp", async () => {
+  for (const [brain, thinking] of [["fast", { type: "between_tools" }], ["smart", undefined]]) {
     await lines(await post("/api/voice-turn", { history: hello, brain }));
-    assert.equal(state.claude.at(-1).body.thinking, undefined);
+    assert.deepEqual(state.claude.at(-1).body.thinking, thinking);
     assert.equal(state.claude.at(-1).body.output_config.effort, "low");
   }
 });
@@ -548,6 +624,21 @@ test("câu gần như đã nói xong thì không coi là bị ngắt", async () 
   await tick(0.9); c._committed("Bác gọi rồi cháu");
   assert.equal(sent[0][1].cut, undefined);
   c.stop();
+});
+
+test("STT gửi lại chữ của câu vừa chốt lúc AI mới nói: không coi là ngắt lời; có chữ mới hoặc đã lâu thì vẫn ngắt", async () => {
+  const run = async (text, late) => {
+    const { c } = await speakingCall(TWO); // câu vừa chốt là "Chào cháu"
+    c.history.find((m) => m.role === "user").text = "Con kể cho bà nghe chuyện gì vui đi.";
+    if (late) c.commitAt -= 5000;
+    c._partial(text);
+    const { paused } = c;
+    c.stop();
+    return paused;
+  };
+  assert.equal(await run("Con kể-"), false);
+  assert.equal(await run("Con kể chậm thôi"), true);
+  assert.equal(await run("Con kể", true), true);
 });
 
 test("một chữ Thôi, Cứu là dừng ngay; chữ AI vừa nói thì chờ chốt câu", async () => {
@@ -694,6 +785,9 @@ test("lời dặn: mặc định xưng cháu gọi bác, và đổi theo cách n
   const p = buildSystemPrompt({ lang: "vi", personaName: "Mai", address: "bác", region: "bac" });
   assert.match(p, /Mặc định: xưng "cháu", gọi người đối diện là "bác"/);
   assert.match(p, /họ xưng "anh" thì gọi là "anh"/);
+  // Nhiều người dùng chung máy: chữ tự xưng phải đi đúng cặp với người đang nghe.
+  assert.match(p, /nói với "anh", "chị" thì là "em"; nói với "bà", "ông", "bác", "cô", "chú" thì là "con" hoặc "cháu"/);
+  assert.match(p, /"Mẹ anh ngồi đây, em nói chuyện với bà nhé\.", bà chưa nói lần nào → "Dạ, bà ơi, cháu chào bà ạ/);
   assert.doesNotMatch(p, /Giữ cách xưng hô này suốt|Luôn gọi đúng là/); // không được mâu thuẫn với việc đổi xưng hô
   assert.doesNotMatch(p, /undefined/);
 });

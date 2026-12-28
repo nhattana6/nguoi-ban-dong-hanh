@@ -41,6 +41,7 @@
   const isStop = (text, spoken) => { const w = words(text); return w.length === 1 && (CRIES.has(w[0]) || (STOPS.has(w[0]) && !words(spoken).includes(w[0]))); };
   const MAX_RESUMES = 2; // mỗi lượt chỉ dừng nhầm tối đa 2 lần; sau đó phải có câu chốt hẳn hoặc lệnh dừng mới ngắt
   const MAX_GUESSES = 2; // mỗi câu chỉ tự gộp chữ chưa chốt tối đa 2 lần, để tiếng người khác không làm AI chờ mãi
+  const RESEND_MS = 4000; // trong khoảng này sau khi chốt câu, STT có thể gửi lại vài chữ của chính câu đó
   const HEARD_ALL = 0.4; // còn dưới 0,4 giây thì coi như đã nghe hết câu
 
   const b64 = (buf) => { const a = new Uint8Array(buf); let s = ""; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode(...a.subarray(i, i + 8192)); return btoa(s); };
@@ -71,6 +72,7 @@
       this.turn = null; this.paused = false; this.nod = ""; // lượt đang trả lời; đang tạm dừng vì nghi có người ngắt lời; lời đáp ngắn cho câu hỏi AI đang nói dở
       // Đo độ trễ: khung cuối có tiếng, lúc STT trả chữ mới gần nhất, lúc người dùng nói xong câu vừa chốt (0 = chưa biết).
       this.lastSpeech = 0; this.textAt = 0; this.speechEnd = 0; this.commitAt = 0; // commitAt: lúc STT chốt câu
+      this.draft = null; // câu trả lời Claude đang soạn trước, khi STT báo có vẻ người dùng đã nói xong (xem _eager)
       this.sends = 0; // số lần gửi máy chủ cho câu hiện tại, lớn hơn 1 là đã bị hủy rồi gửi lại
       this.sttRetries = 0; this.started = false;
       this.metric = null; // số đo của lượt đang trả lời, chưa báo về máy chủ
@@ -123,6 +125,7 @@
       if (this.closed) return;
       this.closed = true;
       this._summary();
+      this._dropDraft();
       this._cut();
       try { this.ws && this.ws.close(); } catch {}
       this.stream.getTracks().forEach((t) => t.stop());
@@ -175,6 +178,7 @@
           if (!this.started) { this.started = true; this.on.ready(); this._turn(); }
         } else if (d.message_type === "partial_transcript") this._partial(d.text || "");
         else if (d.message_type === "committed_transcript") this._committed(d.text || "");
+        else if (d.message_type === "eager_end_of_turn") this._eager(d.text || "");
         else if (d.error) {
           reason = String(d.error);
           warn("STT báo lỗi:", d.message_type, d.error);
@@ -197,15 +201,42 @@
       } catch { if (!this.closed) this._reconnect(reason); }
     }
 
+    // STT đoán người dùng đã nói xong nhưng chưa chốt câu: nhờ Claude soạn trước, chưa phát tiếng và chưa ghi gì vào lịch sử.
+    // Chốt đúng câu đó thì _turn dùng luôn bản soạn; người dùng nói tiếp thì bỏ.
+    _eager(text) {
+      text = text.trim();
+      if (this.closed || this.mode !== "listening" || this.paused || this.guess || !words(text).length || isHesitation(text)) return;
+      if (performance.now() - this.quietAt < 1500 && isEcho(text, this.said, 4)) return;
+      const last = this.history[this.history.length - 1], more = last && last.role === "user";
+      const history = [...(more ? this.history.slice(0, -1) : this.history), { role: "user", text: more ? last.text + " " + text : text }];
+      const key = this._key(history);
+      if (this.draft && this.draft.key === key) return;
+      this._dropDraft();
+      log(`Có vẻ đã nói xong, nhờ Claude soạn trước: "${text}"`);
+      const abort = new AbortController();
+      // +2: _heard và _turn mỗi bên tăng turnId một lần, nên số lượt trong log máy chủ vẫn trùng với log ở đây.
+      const reply = this.post("/api/voice-turn", { history, callId: this.session.callId, turn: this.turnId + 2 }, abort.signal);
+      reply.catch(() => {}); // lỗi thì _turn sẽ thử lại
+      this.draft = { key, text, abort, reply, at: performance.now() };
+    }
+    // Hai lịch sử coi là giống nhau nếu câu cuối chỉ khác dấu câu hay chữ hoa.
+    _key(history) { return JSON.stringify([history.slice(0, -1), words(history[history.length - 1].text)]); }
+    _dropDraft() {
+      if (!this.draft) return;
+      log("Bỏ bản soạn trước");
+      this.draft.abort.abort(); this.draft = null;
+    }
+
     _partial(text) {
       if (!words(text).length) return;
+      if (this.draft && words(text).join(" ") !== words(this.draft.text).join(" ")) this._dropDraft(); // người dùng nói tiếp
       // Tiếng thở hay tiếng ồn hay bị STT nghe thành "Ừ", "Dạ". Khi AI đang nghĩ thì không hủy câu trả lời vì chữ đó.
       if (this.mode === "thinking" && isFiller(text)) return this.stats.fillers++, log(`Bỏ qua tiếng đệm khi AI đang nghĩ: "${text}"`);
       const fresh = text !== this.dbg.pending;
       if (fresh) { this.textAt = performance.now(); log(`Nghe dở (${this.mode}): "${text}"`); this._touch(); }
       this.dbg.pending = text; this.dbg.loud = this.dbg.soft = 0;
       if (this.mode === "speaking") {
-        const real = words(text).length >= 2 && !isNod(text, true) && !isEcho(text, this.said) && !this._guessed(text) && !(this.turn && this.turn.resumes >= MAX_RESUMES);
+        const real = words(text).length >= 2 && !isNod(text, true) && !isEcho(text, this.said) && !this._guessed(text) && !this._resent(text) && !(this.turn && this.turn.resumes >= MAX_RESUMES);
         if (real || isStop(text, this.said)) this._pause(text); // ngắt lời AI
       } else if (this.mode === "thinking" && fresh) this._hold(text);
       if (this.mode !== "speaking" && this.on.caption && !isFiller(text)) this.on.caption(text); // chữ đang nghe, hiện ngay; tiếng đệm lẻ thì chờ chốt câu
@@ -249,6 +280,12 @@
       this.speechEnd = Math.min(this.lastSpeech || this.textAt, this.textAt); this.commitAt = performance.now(); this.sends = 0;
       this._turn();
     }
+    // Câu vừa chốt xong mà nghe lại đúng chữ của câu đó: STT gửi lại, không phải người dùng ngắt lời.
+    _resent(text) {
+      if (performance.now() - this.commitAt > RESEND_MS) return false;
+      const last = [...this.history].reverse().find((m) => m.role === "user"), known = new Set(words(last ? last.text : ""));
+      return words(text).every((w) => known.has(w));
+    }
     // Chữ này đã nằm trong phần tự gộp, tức là đã được hỏi rồi.
     _guessed(text) { const g = this.guess && new Set(words(this.guess.text)); return !!g && words(text).every((w) => g.has(w) || FILLERS.has(w)); }
     _committed(text) {
@@ -273,6 +310,7 @@
       if (!words(text).length || echo || nod || (busy && isFiller(text))) {
         // Đáp ngắn trong lúc AI đang hỏi ("Dạ đúng rồi"): để AI hỏi xong rồi mới nhận làm câu trả lời.
         if (nod && !echo && this.turn && this.turn.now && /\?["”’)]*$/.test(this.turn.now.text)) this.nod = text;
+        this._dropDraft();
         log("→ Bỏ qua câu này:", !words(text).length ? "không có chữ" : echo ? `coi là tiếng vọng từ loa, AI vừa nói: "${this.said.trim()}"` : "coi là tiếng đệm khi AI đang nghĩ hoặc đang nói");
         if (this.mode === "listening" && this.on.caption) this.on.caption("");
         if (this.paused) return this._resume("tiếng vừa nghe không phải lời ngắt");
@@ -352,10 +390,14 @@
     // retry: gửi lại vì lỗi. slow: gửi lại vì chờ quá lâu. Mỗi loại chỉ một lần.
     async _turn(retry = false, slow = false) {
       this._cut();
-      const id = this.turnId, abort = (this.turnAbort = new AbortController());
+      let draft = null;
+      if (this.draft && !retry && !slow && this.history.length && this.draft.key === this._key(this.history)) { draft = this.draft; this.draft = null; }
+      this._dropDraft();
+      const id = this.turnId, abort = (this.turnAbort = draft ? draft.abort : new AbortController());
       const live = () => id === this.turnId && !this.closed;
+      // lead: số ms Claude đã soạn trước khi câu được chốt.
       // chunks: các mẩu tiếng đã nhận; firstAt: lúc nhận mẩu đầu; held: số ms tiếng đã sẵn sàng nhưng bị giữ lại.
-      const turn = { left: 0, done: false, played: 0, message: null, sentAt: performance.now(), timing: null, firstChars: 0, replyChars: 0, chunks: [], firstAt: 0, held: 0, now: null, resumes: 0, live };
+      const turn = { left: 0, done: false, played: 0, message: null, sentAt: performance.now(), lead: draft ? performance.now() - draft.at : 0, timing: null, firstChars: 0, replyChars: 0, chunks: [], firstAt: 0, held: 0, now: null, resumes: 0, live };
       const settle = (turn.settle = () => {
         if (!live() || !turn.done || turn.left || this.paused || this.holdTimer) return;
         const nod = this.nod;
@@ -367,13 +409,13 @@
       this._mode("thinking");
       let error = "";
       const t0 = performance.now(), ms = () => Math.round(performance.now() - t0) + " ms";
-      log(`Lượt #${id}: gửi máy chủ${retry || slow ? " (thử lại)" : ""}, ${this.history.length} tin trong lịch sử`);
+      log(draft ? `Lượt #${id}: dùng bản soạn trước từ ${Math.round(turn.lead)} ms` : `Lượt #${id}: gửi máy chủ${retry || slow ? " (thử lại)" : ""}, ${this.history.length} tin trong lịch sử`);
       if (!slow && this.history.length) this.silentTimer = setTimeout(() => {
         warn(`Lượt #${id}: chờ ${this.silentMs} ms chưa có câu trả lời, gửi lại một lần`);
         this._turn(retry, true);
       }, this.silentMs);
       try {
-        const r = await this.post("/api/voice-turn", { history: this.history, callId: this.session.callId, turn: id }, abort.signal);
+        const r = await (draft ? draft.reply : this.post("/api/voice-turn", { history: this.history, callId: this.session.callId, turn: id }, abort.signal));
         log(`Lượt #${id}: máy chủ nhận, HTTP ${r.status} sau ${ms()}`);
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || "");
         const reader = r.body.getReader(), dec = new TextDecoder();
@@ -417,7 +459,10 @@
     }
     // Độ trễ từ lúc người dùng nói xong tới lúc loa phát tiếng đầu, tách theo từng khâu. null = lượt này không đo được.
     _latency(turn) {
-      const end = this.speechEnd, { claude = 0, tts = 0 } = turn.timing || {};
+      const end = this.speechEnd, lead = turn.lead || 0;
+      let { claude = 0, tts = 0 } = turn.timing || {};
+      // Phần làm xong trước lúc chốt câu thì người dùng không phải chờ.
+      tts = Math.max(0, tts - Math.max(0, lead - claude)); claude = Math.max(0, claude - lead);
       this.speechEnd = 0;
       const last = this.history[this.history.length - 1];
       this.metric = { turn, at: performance.now(), d: null, heardChars: chars(last && last.role === "user" ? last.text : "") };

@@ -12,8 +12,8 @@ const keepFetch = (url, init) => netFetch(url, { ...init, dispatcher });
 const EL_API = process.env.ELEVEN_API_URL || "https://api.elevenlabs.io";
 
 const LLMS = {
-  fast: process.env.CLAUDE_MODEL_FAST || "claude-sonnet-5-6",
-  smart: process.env.CLAUDE_MODEL_SMART || "claude-opus-5-6",
+  fast: process.env.CLAUDE_MODEL_FAST || "claude-sonnet-5-5",
+  smart: process.env.CLAUDE_MODEL_SMART || "claude-opus-5-5",
 };
 
 // Giọng ElevenLabs (ID trong Voice Library). Có thể thay bằng biến môi trường.
@@ -24,12 +24,15 @@ const VOICES = {
   en: process.env.ELEVEN_VOICE_EN || "EXAVITQu4vr4xnSDxMaL", // Sarah (giọng mặc định của ElevenLabs)
 };
 
-// Flash v2.5 (eleven_flash_v2_5) tạo giọng nhanh hơn nhưng hay đọc sai dấu tiếng Việt ("ê ẩm" thành "ê ấm"), có câu còn đọc lặp hơn 10 giây.
-const TTS_MODEL = process.env.ELEVEN_TTS_MODEL || "eleven_flash_v2_5";
+// Không dùng Flash v2.5 (eleven_flash_v2_5) cho tiếng Việt: hay đọc sai dấu ("ê ẩm" thành "ê ấm"), có câu còn đọc lặp hơn 10 giây.
+// Đo 28/12/2026 với cả 3 giọng miền: Flash sai 19/312 chữ, v4 Turbo sai 1/312, thời gian ra tiếng đầu tương đương.
+const TTS_MODEL = process.env.ELEVEN_TTS_MODEL || "eleven_v4_turbo";
 // PCM 16 bit, một kênh: trình duyệt phát được từng mẩu nhỏ, không phải chờ đủ cả câu như mp3.
 const TTS_RATE = 24000;
 const AUDIO_BLOCK = TTS_RATE * 2 / 10; // gửi mỗi mẩu ít nhất 100 ms
 const STT_MODEL = process.env.ELEVEN_STT_MODEL || "scribe_v3_live";
+// STT báo sớm khi xác suất người dùng đã nói xong đạt mức này (0,3–0,95), để trình duyệt nhờ Claude soạn trước. Thấp hơn = sớm hơn nhưng hay phải bỏ bản soạn.
+const EAGER_END = "0.4";
 const MAX_SECONDS = Number(process.env.VOICE_MAX_SECONDS || 600);
 const MAX_HISTORY = 60; // số lượt gần nhất gửi cho Claude
 const MAX_TURN_CHARS = 2000;
@@ -134,7 +137,7 @@ async function sttUrl(lang) {
   if (!token) throw new ServiceError("ElevenLabs", 502, "Không nhận được mã STT");
   const q = new URLSearchParams({
     model_id: STT_MODEL, token, audio_format: "pcm_16000", language_code: lang,
-    commit_strategy: STT_MODEL === "scribe_v3_live" ? "turn_prediction" : "vad",
+    ...(STT_MODEL === "scribe_v3_live" ? { commit_strategy: "turn_prediction", eager_end_of_turn_threshold: EAGER_END } : { commit_strategy: "vad" }),
   });
   return `${EL_API.replace(/^http/, "ws")}/v1/speech-to-text/realtime?${q}`;
 }
@@ -156,8 +159,8 @@ async function warmClaude() {
 // Sonnet 5.5 trở lên: nếu bộ lọc an toàn từ chối nhầm thì API tự chuyển sang mô hình khác.
 const canFallback = (model) => /^claude-(sonnet-5-[56]|opus-5(-[56])?|fable-5-[12])$/.test(model);
 
-// Sonnet 5.6 và Opus 5.6 tự quyết định lúc nào cần suy nghĩ trước, không tắt được (gửi lệnh tắt là bị API từ chối), chỉ giảm bằng effort "low" ở dưới.
-// Riêng Sonnet 5.5 tắt được, dùng khi đặt CLAUDE_MODEL_FAST=claude-sonnet-5-5 để trả lời nhanh hơn.
+// Chỉ Sonnet 5.5 tắt được suy nghĩ trước khi trả lời (câu đầu nhanh hơn khoảng 1 giây).
+// Opus 5.5, Opus 5.6 và Sonnet 5.6 không tắt được (gửi lệnh tắt là bị API từ chối), chỉ giảm bằng effort "low" ở dưới.
 const THINKING_OFF = { "claude-sonnet-5-5": { type: "between_tools" } };
 
 function openClaude({ model, system, messages, signal }) {

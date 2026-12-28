@@ -4,6 +4,8 @@ node_modules/
 .claude/settings.local.json
 .netlify/
 .vercel/
+.wrangler/
+.dev.vars*
 .DS_Store
 *.log
 .env.*

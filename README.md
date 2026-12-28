@@ -98,8 +98,9 @@ Mở đường dẫn này trên điện thoại hoặc máy tính bảng của �
 
 Trang `/voice` (ví dụ `https://nguoi-ban-dong-hanh.netlify.app/voice?code=...`) là bản demo chỉ có giọng. ElevenLabs lo nghe (Speech to Text) và đọc (Text to Speech), còn Claude của Anthropic trả lời, gọi thẳng bằng API key của bạn. Không dùng ElevenLabs Agents.
 
-- Giọng ElevenLabs theo miền Bắc / Trung / Nam, mô hình giọng mặc định là Eleven Flash v2.5, đổi bằng `ELEVEN_TTS_MODEL` (ví dụ `eleven_v4_turbo`).
-- Bộ não chọn được: Claude Sonnet 5.6 (nhanh) hoặc Claude Opus 5.6 (thông minh hơn).
+- Giọng ElevenLabs theo miền Bắc / Trung / Nam, mô hình giọng mặc định là Eleven v4 Turbo, đổi bằng `ELEVEN_TTS_MODEL`. Không nên dùng `eleven_flash_v2_5` vì hay đọc sai dấu tiếng Việt.
+- Bộ não chọn được: Claude Sonnet 5.5 (nhanh, đã tắt suy nghĩ trước) hoặc Claude Opus 5.5 (thông minh hơn nhưng chậm hơn, vì không tắt được suy nghĩ).
+- Khi ElevenLabs đoán người dùng vừa nói xong, Claude soạn trước câu trả lời; chỉ phát khi câu nói được chốt, người dùng nói tiếp thì bỏ bản soạn đó.
 - Đọc ngay từng câu khi Claude viết xong câu đó, vừa nhận âm thanh vừa phát; người dùng có thể ngắt lời AI.
 - Có đồng hồ đo độ trễ: từ lúc người dùng ngừng nói đến khi nghe AI trả lời. Khi chạy trên máy mình, thời gian từng lượt được ghi vào `docs/bao-cao/thoi-gian-tung-luot.csv` (không ghi nội dung trò chuyện).
 
@@ -110,6 +111,19 @@ Cách bật:
 4. Chạy lại server (hoặc deploy lại), mở `/api/voice-diag` để kiểm tra riêng Claude, đọc và nghe.
 
 Lưu ý: gói miễn phí của ElevenLabs không dùng được giọng trong Voice Library qua API, nên các giọng miền có thể cần gói trả phí. Nên đeo tai nghe nếu loa to làm AI nghe nhầm tiếng của chính mình.
+
+## 5c. Deploy lên Cloudflare (gói miễn phí, đang thử nghiệm)
+
+Trang web do Cloudflare phục vụ thẳng, còn `/api/...` chạy trong một Durable Object (`cloudflare/worker.mjs`, cấu hình ở `wrangler.jsonc`). Cần Node.js 22.19 trở lên trên máy deploy.
+
+1. Tạo tài khoản miễn phí ở https://dash.cloudflare.com, rồi đăng nhập trên máy: `npx wrangler@4 login`
+2. Tạo file `.env.cloudflare` (git tự bỏ qua) có đủ ba dòng `ANTHROPIC_API_KEY=...`, `ELEVENLABS_API_KEY=...`, `ACCESS_CODE=...`. Thiếu dòng nào thì không deploy được. Muốn dùng cả trang video thì thêm `ANAM_API_KEY=...`.
+3. Deploy: `npx wrangler@4 deploy --secrets-file .env.cloudflare`
+4. Mở `https://<địa chỉ vừa nhận>/api/voice-diag?code=<mã>` để kiểm tra, rồi mở `/voice?code=<mã>` để gọi.
+
+Địa chỉ ngắn `https://nguoi-ban-dong-hanh.pages.dev/voice?code=<mã>` chỉ chuyển tiếp về app ở trên (`cloudflare/pages`), nên deploy app ở bước 3 là cả hai địa chỉ cùng có bản mới. Chỉ khi sửa trong `cloudflare/pages` mới cần: `cd cloudflare/pages` rồi `npx wrangler@4 pages deploy --branch main`.
+
+Xem log: `npx wrangler@4 tail`. Gỡ hẳn: `npx wrangler@4 delete`.
 
 ## 6. Tùy chỉnh
 
