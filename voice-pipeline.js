@@ -12,8 +12,8 @@ const keepFetch = (url, init) => netFetch(url, { ...init, dispatcher });
 const EL_API = process.env.ELEVEN_API_URL || "https://api.elevenlabs.io";
 
 const LLMS = {
-  fast: process.env.CLAUDE_MODEL_FAST || "claude-haiku-5-5",
-  smart: process.env.CLAUDE_MODEL_SMART || "claude-sonnet-5-5",
+  fast: process.env.CLAUDE_MODEL_FAST || "claude-sonnet-5-6",
+  smart: process.env.CLAUDE_MODEL_SMART || "claude-opus-5-6",
 };
 
 // Giọng ElevenLabs (ID trong Voice Library). Có thể thay bằng biến môi trường.
@@ -153,12 +153,12 @@ async function warmClaude() {
   try { await anthropic().models.retrieve(LLMS.fast, {}, { timeout: 5000, maxRetries: 0 }); } catch { /* bỏ qua */ }
 }
 
-// Sonnet 5.5 trở lên: nếu bộ lọc an toàn từ chối nhầm thì API tự chuyển sang mô hình khác. Haiku không có tính năng này.
+// Sonnet 5.5 trở lên: nếu bộ lọc an toàn từ chối nhầm thì API tự chuyển sang mô hình khác.
 const canFallback = (model) => /^claude-(sonnet-5-[56]|opus-5(-[56])?|fable-5-[12])$/.test(model);
 
-// Haiku 5.5 và Sonnet 5.5 mặc định tự suy nghĩ trước ở một số lượt, làm chữ đầu tiên tới chậm thêm 1–3 giây. Trò chuyện ngắn thì không cần.
-// Mỗi mô hình có cách tắt riêng, gửi nhầm là bị API từ chối. Mô hình khác (như Sonnet 5.6) không tắt được nên không gửi gì.
-const THINKING_OFF = { "claude-haiku-5-5": { type: "disabled" }, "claude-sonnet-5-5": { type: "between_tools" } };
+// Sonnet 5.6 và Opus 5.6 tự quyết định lúc nào cần suy nghĩ trước, không tắt được (gửi lệnh tắt là bị API từ chối), chỉ giảm bằng effort "low" ở dưới.
+// Riêng Sonnet 5.5 tắt được, dùng khi đặt CLAUDE_MODEL_FAST=claude-sonnet-5-5 để trả lời nhanh hơn.
+const THINKING_OFF = { "claude-sonnet-5-5": { type: "between_tools" } };
 
 function openClaude({ model, system, messages, signal }) {
   const body = {

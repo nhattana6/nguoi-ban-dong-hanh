@@ -99,7 +99,7 @@ test("ghi thời gian từng lượt ra CSV, không ghi nội dung, chặn dữ 
     const out = fs.readFileSync(file, "utf8"), rows = out.trim().split("\n").map((l) => l.split(","));
     assert.equal(rows.length, 4);
     assert.ok(rows.every((r) => r.length === 15));
-    assert.deepEqual(rows[1].slice(2), [callId, "1", "nam", "claude-haiku-5-5", "5000", "1000", "300", "1300", "900", "2500", "300", "2", V.TTS_MODEL]);
+    assert.deepEqual(rows[1].slice(2), [callId, "1", "nam", "claude-sonnet-5-6", "5000", "1000", "300", "1300", "900", "2500", "300", "2", V.TTS_MODEL]);
     assert.deepEqual(rows[2].slice(6, 14), Array(8).fill(""));
     assert.deepEqual(rows[3].slice(6, 14), Array(8).fill(""));
     assert.ok(!out.includes("BÍ MẬT"));
@@ -125,17 +125,18 @@ test("trả lời theo đúng thứ tự câu dù TTS câu đầu chậm hơn", 
   assert.equal(Buffer.from(l[0].audio, "base64").toString(), "mp3:Dạ, cháu nghe đây ạ.");
   assert.equal(l[0].rate, 24000);
   const { body } = state.claude[0];
-  assert.equal(body.model, "claude-haiku-5-5");
+  assert.equal(body.model, "claude-sonnet-5-6");
   assert.equal(body.messages[0].role, "user");
   assert.equal(body.messages.at(-1).content, "Chào cháu");
-  assert.equal(body.fallbacks, undefined);
 });
 
-test("Sonnet bật chuyển mô hình dự phòng khi bị từ chối", async () => {
-  await lines(await post("/api/voice-turn", { brain: "smart", history: hello }));
-  assert.equal(state.claude[0].body.model, "claude-sonnet-5-5");
-  assert.equal(state.claude[0].body.fallbacks, "default");
-  assert.match(state.claude[0].beta, /server-side-fallback/);
+test("Sonnet 5.6 và Opus 5.6 bật chuyển mô hình dự phòng khi bị từ chối", async () => {
+  for (const [brain, model] of [["fast", "claude-sonnet-5-6"], ["smart", "claude-opus-5-6"]]) {
+    await lines(await post("/api/voice-turn", { brain, history: hello }));
+    assert.equal(state.claude.at(-1).body.model, model);
+    assert.equal(state.claude.at(-1).body.fallbacks, "default");
+    assert.match(state.claude.at(-1).beta, /server-side-fallback/);
+  }
 });
 
 test("Claude không trả lời gì thì vẫn nói một câu lịch sự", async () => {
@@ -291,10 +292,11 @@ test("đo độ trễ: tính cả đoạn nói nhỏ, bỏ tiếng ồn sau câu
   c.stop();
 });
 
-test("Haiku và Sonnet 5.5 không suy nghĩ trước, mỗi mô hình một cách tắt", async () => {
-  for (const [brain, want] of [["fast", { type: "disabled" }], ["smart", { type: "between_tools" }]]) {
+test("Sonnet 5.6 và Opus 5.6 không gửi lệnh tắt suy nghĩ (API sẽ từ chối), chỉ dùng effort thấp", async () => {
+  for (const brain of ["fast", "smart"]) {
     await lines(await post("/api/voice-turn", { history: hello, brain }));
-    assert.deepEqual(state.claude.at(-1).body.thinking, want);
+    assert.equal(state.claude.at(-1).body.thinking, undefined);
+    assert.equal(state.claude.at(-1).body.output_config.effort, "low");
   }
 });
 

@@ -222,8 +222,8 @@
         <div class="row-gap">
           <span class="field-label" id="brain-label">Bộ não</span>
           <div class="chips" role="radiogroup" aria-labelledby="brain-label" id="brain-chips">
-            <button class="chip" data-value="fast" aria-pressed="true">Nhanh<small>Claude Haiku 5.5</small></button>
-            <button class="chip" data-value="smart" aria-pressed="false">Thông minh hơn<small>Claude Sonnet 5.5</small></button>
+            <button class="chip" data-value="fast" aria-pressed="true">Nhanh<small>Claude Sonnet 5.6</small></button>
+            <button class="chip" data-value="smart" aria-pressed="false">Thông minh hơn<small>Claude Opus 5.6</small></button>
           </div>
         </div>
 
@@ -488,7 +488,7 @@
     $("transcript").querySelectorAll(".msg").forEach((m) => m.remove()); $("transcript-empty").classList.remove("hidden");
     $("transcript-empty").textContent = t().noText;
     $("timer").textContent = "00:00";
-    $("brain-badge").textContent = getBrain() === "smart" ? "Claude Sonnet 5.5" : "Claude Haiku 5.5";
+    $("brain-badge").textContent = getBrain() === "smart" ? "Claude Opus 5.6" : "Claude Sonnet 5.6";
     show("call");
     setCaption("");
     setState("connecting", t().micAsk);
