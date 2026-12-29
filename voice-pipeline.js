@@ -3,7 +3,7 @@
 // API key của ElevenLabs và Anthropic chỉ nằm ở máy chủ.
 
 const { Agent, fetch: netFetch } = require("undici");
-const { buildSystemPrompt, firstMessage } = require("./prompts");
+const { buildSystemPrompt, clockNote, firstMessage } = require("./prompts");
 
 // Giữ kết nối mở giữa các lượt nói. Mặc định Node đóng sau 4 giây, nên lượt nào cũng phải kết nối lại; mạng rớt đúng gói đó là chậm thêm 1–2 giây.
 const dispatcher = new Agent({ keepAliveTimeout: 60_000, connect: { timeout: 10_000 } });
@@ -34,7 +34,8 @@ const STT_MODEL = process.env.ELEVEN_STT_MODEL || "scribe_v3_live";
 // STT báo sớm khi xác suất người dùng đã nói xong đạt mức này (0,3–0,95), để trình duyệt nhờ Claude soạn trước. Thấp hơn = sớm hơn nhưng hay phải bỏ bản soạn.
 const EAGER_END = "0.4";
 const MAX_SECONDS = Number(process.env.VOICE_MAX_SECONDS || 600);
-const MAX_HISTORY = 60; // số lượt gần nhất gửi cho Claude
+// Số tin gần nhất gửi cho Claude. Quá mức thì bỏ cả cụm tin cũ một lần: bỏ dần ở mỗi lượt sẽ làm mất cache, lượt nào cũng đắt gấp hơn 10 lần.
+const MAX_HISTORY = 200, DROP_HISTORY = 50;
 const MAX_TURN_CHARS = 2000;
 
 const elevenKey = () => (process.env.ELEVENLABS_API_KEY || process.env.ELEVEN_API_KEY || "").trim();
@@ -168,7 +169,6 @@ function openClaude({ model, system, messages, signal }) {
     model, system, messages,
     max_tokens: 4000,
     output_config: { effort: "low" }, // nói chuyện thường ngày: ưu tiên trả lời nhanh
-    cache_control: { type: "ephemeral" },
     ...(THINKING_OFF[model] ? { thinking: THINKING_OFF[model] } : {}),
   };
   return canFallback(model)
@@ -186,12 +186,21 @@ function toClaudeMessages(history, lang) {
     if (m.role !== "user" || !before) return text;
     return (lang === "en" ? `(Interrupted you while you were saying: "${before}". They may not have heard all of it.) ` : `(Vừa ngắt lời khi bạn đang nói câu: "${before}". Có thể chưa nghe hết câu đó.) `) + text;
   };
-  const list = (Array.isArray(history) ? history : [])
-    .filter((m) => m && typeof m.text === "string" && m.text.trim())
-    .slice(-MAX_HISTORY)
+  const all = (Array.isArray(history) ? history : []).filter((m) => m && typeof m.text === "string" && m.text.trim());
+  const list = all
+    .slice(Math.ceil(Math.max(0, all.length - MAX_HISTORY) / DROP_HISTORY) * DROP_HISTORY)
     .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: note(m, m.text.trim().slice(0, MAX_TURN_CHARS)) }));
   if (list.length && list[0].role === "assistant") list.unshift({ role: "user", content: "(Bắt đầu cuộc trò chuyện)" });
   return list;
+}
+
+// Đặt điểm cache ở cuối lời dặn và cuối câu mới nhất (phần đã cache chỉ tính 5% giá). Giờ hiện tại đứng sau điểm cache vì nó thay đổi.
+const CACHE = { cache_control: { type: "ephemeral" } };
+function withCache(system, messages, lang) {
+  const last = messages.at(-1), clock = clockNote(lang);
+  const content = [{ type: "text", text: last.content, ...CACHE }];
+  if (clock && last.role === "user") content.push({ type: "text", text: clock });
+  return { system: [{ type: "text", text: system, ...CACHE }], messages: [...messages.slice(0, -1), { ...last, content }] };
 }
 
 // ---------- Cắt câu để đọc ngay ----------
@@ -290,7 +299,7 @@ async function runTurn({ lang, region, brain, personaName, userName, address, hi
       add(firstMessage(who));
     } else {
       const split = sentenceSplitter();
-      const stream = open({ model: LLMS[brain] || LLMS.fast, system: buildSystemPrompt({ ...who, region }), messages, signal: sig });
+      const stream = open({ model: LLMS[brain] || LLMS.fast, ...withCache(buildSystemPrompt({ ...who, region, clockInMessage: true }), messages, lang), signal: sig });
       let first = true;
       for await (const ev of stream) {
         if (ev.type === "content_block_start" && ev.content_block.type === "thinking") log("Claude đang suy nghĩ trước khi trả lời (lượt này sẽ chậm hơn)");

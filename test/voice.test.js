@@ -128,7 +128,7 @@ test("trả lời theo đúng thứ tự câu dù TTS câu đầu chậm hơn", 
   const { body } = state.claude[0];
   assert.equal(body.model, "claude-sonnet-5-5");
   assert.equal(body.messages[0].role, "user");
-  assert.equal(body.messages.at(-1).content, "Chào cháu");
+  assert.equal(body.messages.at(-1).content[0].text, "Chào cháu");
 });
 
 test("Sonnet 5.5 và Opus 5.5 bật chuyển mô hình dự phòng khi bị từ chối", async () => {
@@ -716,6 +716,40 @@ test("lời dặn có giờ Việt Nam dù máy chủ chạy giờ quốc tế",
   assert.equal(vietnamNow(new Date("2026-12-24T00:07:00Z")), "7 giờ 5 phút sáng, thứ năm, ngày 24 tháng 12 năm 2026");
   assert.match(vietnamNow(new Date("2026-12-24T17:00:00Z")), /^12 giờ khuya, thứ sáu, ngày 25/);
   assert.match(buildSystemPrompt({ lang: "vi", personaName: "Mai", address: "bác", region: "nam" }), /Bây giờ ở Việt Nam là \d+ giờ/);
+});
+
+test("cache của Claude: lời dặn không đổi theo giờ, giờ nằm sau điểm cache ở câu mới nhất", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-24T00:07:00Z") });
+  const bodies = [];
+  const ask = (history, lang = "vi") => V.runTurn({ lang, region: "nam", personaName: "Mai", address: "bác", history, emit() {} }, {
+    resolveVoice: async () => ({ voiceId: "x" }), async *speak() { yield Buffer.alloc(2); },
+    openClaude: (o) => { bodies.push(o); return { async *[Symbol.asyncIterator]() {}, finalMessage: async () => ({ stop_reason: "end_turn" }) }; },
+  });
+  await ask(hello);
+  t.mock.timers.setTime(+new Date("2026-12-24T00:31:00Z"));
+  await ask([...hello, { role: "assistant", text: "Dạ." }, { role: "user", text: "Mấy giờ rồi?" }]);
+  const [a, b] = bodies;
+  assert.deepEqual(a.system, b.system);
+  assert.ok(!/7 giờ/.test(JSON.stringify(b.system)));
+  assert.deepEqual(a.system[0].cache_control, { type: "ephemeral" });
+  assert.equal(a.messages.at(-1).content[0].text, "Chào cháu");
+  assert.deepEqual(a.messages.at(-1).content[0].cache_control, { type: "ephemeral" });
+  assert.match(a.messages.at(-1).content[1].text, /7 giờ 5 phút sáng/);
+  assert.match(b.messages.at(-1).content[1].text, /7 giờ 30 phút sáng/);
+  assert.equal(b.messages[a.messages.length - 1].content, "Chào cháu"); // câu cũ không còn giờ
+  await ask(hello, "en");
+  assert.equal(bodies[2].messages.at(-1).content.length, 1);
+});
+
+test("cuộc gọi dài: tin cũ chỉ bị bỏ từng cụm, không trượt đi ở mỗi lượt", () => {
+  const h = (n) => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? "user" : "assistant", text: "tin " + i }));
+  const first = (n) => V.toClaudeMessages(h(n), "vi").find((m) => /^tin/.test(m.content)).content;
+  assert.equal(first(100), "tin 0");
+  assert.equal(first(200), "tin 0");
+  assert.equal(first(202), "tin 50");
+  assert.equal(first(250), "tin 50");
+  assert.equal(first(252), "tin 100");
+  assert.equal(V.toClaudeMessages(h(1002), "vi").at(-1).content, "tin 1001");
 });
 
 test("lời dặn sửa từ phiên 9 và 10: gọi cháu, roi vọt, chữ lạ, không gài sẵn chuyện kể hay lời ru", () => {

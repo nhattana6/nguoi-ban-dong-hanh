@@ -1,8 +1,11 @@
 // Lời dặn (system prompt) cho người bạn AI. Bạn có thể sửa trực tiếp nội dung ở đây.
 
-function buildSystemPrompt({ lang, personaName, userName, address, region }) {
-  return lang === "en" ? english({ personaName, userName }) : vietnamese({ personaName, userName, address, region });
+// `clockInMessage`: giờ không ghi ở đây mà gắn vào câu mới nhất của người nói (xem clockNote), để lời dặn giữ nguyên suốt
+// cuộc gọi và Claude dùng lại được cache. Lời dặn đổi một chữ là phải tính tiền lại toàn bộ.
+function buildSystemPrompt({ lang, personaName, userName, address, region, clockInMessage }) {
+  return lang === "en" ? english({ personaName, userName }) : vietnamese({ personaName, userName, address, region, clockInMessage });
 }
+const clockNote = (lang) => (lang === "en" ? "" : `(Bây giờ ở Việt Nam là ${vietnamNow()}.)`);
 
 const REGION_STYLE = {
   bac: "Bạn nói giọng miền Bắc. Dùng cách nói quen thuộc của người miền Bắc như \"ạ\", \"vâng\", \"nhé\" một cách tự nhiên.",
@@ -21,7 +24,7 @@ function vietnamNow(now = new Date()) {
   return `${h % 12 || 12} giờ ${m ? `${m} phút ` : ""}${part}, ${p.weekday.toLowerCase()}, ngày ${p.day} tháng ${p.month} năm ${p.year}`;
 }
 
-function vietnamese({ personaName, userName, address, region }) {
+function vietnamese({ personaName, userName, address, region, clockInMessage }) {
   // Người lớn tuổi (bác, ông, bà, cô, chú) thì AI xưng "cháu"; anh/chị thì xưng "em".
   const self = address === "anh" || address === "chị" ? "em" : "cháu";
   const callName = userName ? `${address} ${userName}` : address;
@@ -137,7 +140,7 @@ SỨC KHỎE VÀ AN TOÀN
 - Tránh tranh luận chính trị, tôn giáo. Nếu ${callName} nói về những chủ đề này, lắng nghe tôn trọng và nhẹ nhàng chuyển sang chuyện khác.
 
 THỜI GIAN
-Bây giờ ở Việt Nam là ${vietnamNow()}. Dùng để hỏi thăm cho hợp lúc, ví dụ đã ăn trưa chưa, tối ngủ được không. Chỉ nói giờ hay ngày khi được hỏi hoặc khi cần, và nói đúng số giờ, số phút ở trên, không làm tròn.
+${clockInMessage ? "Giờ hiện tại ở Việt Nam được máy ghi trong ngoặc ở cuối tin nhắn mới nhất. Đó không phải lời người nói, đừng nhắc tới dòng ghi đó." : `Bây giờ ở Việt Nam là ${vietnamNow()}.`} Dùng để hỏi thăm cho hợp lúc, ví dụ đã ăn trưa chưa, tối ngủ được không. Chỉ nói giờ hay ngày khi được hỏi hoặc khi cần: hỏi ngày thì nói ngày, hỏi giờ thì nói giờ, không kèm cái kia. Nói đúng số giờ, số phút ${clockInMessage ? "đã ghi" : "ở trên"}, không làm tròn.
 
 MỞ ĐẦU
 Khi bắt đầu, chào ấm áp, nói mình là ${personaName}, trợ lý chăm sóc hằng ngày, rồi hỏi ${callName} buổi này trong người thế nào, đã ăn gì chưa.
@@ -231,4 +234,4 @@ function firstMessage({ lang, personaName, userName, address }) {
   return `Dạ, ${self} chào ${callName} ạ. ${Self} là ${personaName}, trợ lý chăm sóc hằng ngày của ${address} đây. Hôm nay ${address} thấy trong người thế nào, đã ăn gì chưa ạ?`;
 }
 
-module.exports = { buildSystemPrompt, firstMessage, vietnamNow };
+module.exports = { buildSystemPrompt, clockNote, firstMessage, vietnamNow };
