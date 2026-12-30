@@ -63,8 +63,10 @@
   class VoiceCall {
     // post(path, extraBody, signal) → Response.  on: { ready, mode, message, latency, level, caption, fail }
     // noise: "medium" | "strong" (bỏ trống thì không lọc)
-    constructor({ ctx, stream, session, post, on, noise }) {
-      Object.assign(this, { ctx, stream, session, post, on });
+    // sink (trang có avatar): { push(pcm Int16Array, rate), end(), interrupt(), lead } — tiếng được gửi cho avatar phát kèm nhép môi thay vì phát ra loa.
+    //   lead: số giây avatar phát chậm hơn lúc nhận tiếng, để thời điểm "đang nói" và độ trễ khớp với lúc người dùng thật sự nghe.
+    constructor({ ctx, stream, session, post, on, noise, sink }) {
+      Object.assign(this, { ctx, stream, session, post, on, sink: sink || null });
       this.gateDb = GATE_DB[noise] ?? -Infinity; this.gateHold = 0; this.held = null;
       this.history = []; this.mode = "listening"; this.muted = false; this.closed = false;
       this.sources = new Set(); this.nextTime = 0; this.turnId = 0; this.turnAbort = null; this.failures = 0;
@@ -90,7 +92,9 @@
     async start() {
       await this.ctx.audioWorklet.addModule("/mic-worklet.js");
       if (this.closed) return;
-      this.out = this.ctx.createAnalyser(); this.out.fftSize = 512; this.out.connect(this.ctx.destination);
+      this.out = this.ctx.createAnalyser(); this.out.fftSize = 512;
+      if (this.sink) { const mute = this.ctx.createGain(); mute.gain.value = 0; this.out.connect(mute); mute.connect(this.ctx.destination); } // avatar phát tiếng, ở đây chỉ giữ nhịp
+      else this.out.connect(this.ctx.destination);
       this.mic = new AudioWorkletNode(this.ctx, "mic-worklet", { numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
       this.mic.port.onmessage = ({ data }) => this._mic(data);
       const hp = this.ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 120; // bỏ tiếng ù trầm (quạt, xe cộ)
@@ -336,6 +340,7 @@
     _mode(m) { if (this.mode !== m) { if (this.mode === "speaking") this.quietAt = performance.now(); log(`Trạng thái: ${this.mode} → ${m}`); this._touch(); this.mode = m; this.on.mode(m); } }
     _stopSound() {
       for (const s of this.sources) { s.onended = null; try { s.stop(); } catch {} }
+      if (this.sink && (this.sources.size || this.sinkBusy)) { this.sinkBusy = false; if (this.turn) this.turn.ended = false; try { this.sink.interrupt(); } catch {} }
       this.sources.clear(); this.nextTime = 0;
     }
     // Câu đang phát mà người dùng chưa nghe hết, null nếu không có.
@@ -450,12 +455,19 @@
       if (!live()) return;
       clearTimeout(this.silentTimer);
       turn.done = true;
+      this._sinkEnd(turn);
       if (this.metric) this._report();
       if (error && !turn.chunks.length) {
         if (!retry) return void this._turn(true, slow);
         return this._fail(error.trim());
       }
       settle();
+    }
+    // Báo avatar đã hết câu trả lời (LiveAvatar cần để phát nốt phần đệm cuối).
+    _sinkEnd(turn) {
+      if (!this.sink || !turn.done || turn.ended || !turn.chunks.length || !turn.chunks.every((c) => c.pushed)) return;
+      turn.ended = true;
+      try { this.sink.end(); } catch {}
     }
     // Độ trễ từ lúc người dùng nói xong tới lúc loa phát tiếng đầu, tách theo từng khâu. null = lượt này không đo được.
     _latency(turn) {
@@ -491,7 +503,7 @@
       const buffer = this.ctx.createBuffer(1, pcm.length, sentence.rate), out = buffer.getChannelData(0);
       for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
       if (!sentence.queued) { sentence.queued = true; this.said += " " + sentence.text; }
-      const chunk = { buffer, sentence, done: false, end: 0 };
+      const chunk = { buffer, sentence, done: false, end: 0, pcm, pushed: false };
       clearTimeout(this.silentTimer); turn.firstAt ||= performance.now();
       turn.chunks.push(chunk); turn.left++;
       if (!this.paused && !this.holdTimer) this._schedule(chunk, turn); // đang tạm dừng hay giữ tiếng thì để đó, _resume hoặc _hold sẽ phát
@@ -502,11 +514,12 @@
       src.buffer = buffer; src.connect(this.out);
       const now = this.ctx.currentTime, next = this.nextTime + (sentence.begun || !this.nextTime ? 0 : 0.08); // nghỉ một chút giữa hai câu
       if (sentence.begun && next < now) log(`Mạng chậm, tiếng bị ngắt ${Math.round((now - next) * 1000)} ms`);
-      const at = next > now ? next : now + 0.1;
+      const at = next > now ? next : now + 0.1 + (this.sink ? this.sink.lead || 0 : 0);
       this.nextTime = chunk.end = at + buffer.duration;
       this.sources.add(src);
       src.onended = () => { this.sources.delete(src); chunk.done = true; turn.left--; turn.settle(); };
       src.start(at);
+      if (this.sink) { chunk.pushed = true; this.sinkBusy = true; try { this.sink.push(chunk.pcm, sentence.rate); } catch (e) { warn("Không gửi được tiếng cho avatar:", e.message); } this._sinkEnd(turn); }
       if (sentence.begun) return;
       sentence.begun = true;
       const { text } = sentence;

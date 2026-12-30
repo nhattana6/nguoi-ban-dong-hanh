@@ -448,6 +448,100 @@ async function handleVoiceTurn(req, res) {
   res.end();
 }
 
+// ---------- Avatar nhép môi (trang /avatar): Simli hoặc HeyGen LiveAvatar ----------
+// Máy chủ giữ API key và chỉ trả cho trình duyệt mã phiên dùng một lần. Giọng nói và Claude vẫn đi qua /api/voice-session và /api/voice-turn.
+const SIMLI_API = process.env.SIMLI_API_URL || "https://api.simli.ai";
+const LIVEAVATAR_API = process.env.LIVEAVATAR_API_URL || "https://api.liveavatar.com";
+const simliKey = () => (process.env.SIMLI_API_KEY || "").trim();
+const liveAvatarKey = () => (process.env.LIVEAVATAR_API_KEY || "").trim();
+// Phiên avatar tính tiền theo phút, nên ngắn hơn cuộc gọi chỉ có giọng.
+const AVATAR_MAX_SECONDS = Number(process.env.AVATAR_MAX_SECONDS || 300);
+const SIMLI_FACE = process.env.SIMLI_FACE_ID || "14c60d62-6ebf-424d-b626-1f4f91c33b04";
+const LIVEAVATAR_SANDBOX_AVATAR = "dd73ea75-1218-4ef3-92ce-606d5f7fbc0a"; // Wayne, avatar duy nhất dùng được ở chế độ Sandbox
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function avatarRequest(req, res) {
+  if (!accessOk(req)) { sendJson(res, 403, { error: "bad_code", message: "Đường dẫn chưa đúng. Hãy nhờ người thân gửi lại đường dẫn đầy đủ." }); return null; }
+  try { return JSON.parse((await readBody(req)) || "{}") || {}; } catch { sendJson(res, 400, { error: "bad_request", message: "Dữ liệu gửi lên không hợp lệ." }); return null; }
+}
+async function vendor(name, url, init) {
+  const r = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) });
+  const text = await r.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch {}
+  if (!r.ok) {
+    const detail = (data.detail || data.message || data.error || text || "").toString().slice(0, 200);
+    throw Object.assign(new Error(`${name} trả lỗi ${r.status}${detail ? ": " + detail : ""}`), { status: r.status });
+  }
+  return data;
+}
+
+async function handleAvatarSession(req, res) {
+  const b = await avatarRequest(req, res);
+  if (!b) return;
+  if (overLimit()) return sendJson(res, 429, { error: "too_many", message: "Vừa rồi đã trò chuyện nhiều lần. Hãy nghỉ một lát rồi quay lại sau nhé." });
+  const maxSeconds = Math.min(AVATAR_MAX_SECONDS, voice.MAX_SECONDS);
+  try {
+    if (b.provider === "liveavatar") {
+      if (!liveAvatarKey()) return sendJson(res, 500, { error: "missing_api_key", message: "Chưa có LIVEAVATAR_API_KEY trên máy chủ." });
+      const sandbox = b.sandbox !== false;
+      const avatarId = sandbox ? LIVEAVATAR_SANDBOX_AVATAR : UUID.test(b.avatarId) ? b.avatarId : LIVEAVATAR_SANDBOX_AVATAR;
+      const t = await vendor("LiveAvatar", `${LIVEAVATAR_API}/v1/sessions/token`, {
+        method: "POST", headers: { "X-API-KEY": liveAvatarKey(), "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "LITE", avatar_id: avatarId, is_sandbox: sandbox }),
+      });
+      const token = t.data && t.data.session_token;
+      if (!token) throw new Error("LiveAvatar không trả mã phiên");
+      const s = await vendor("LiveAvatar", `${LIVEAVATAR_API}/v1/sessions/start`, { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" } });
+      const d = s.data || {};
+      if (!d.livekit_url || !d.livekit_client_token || !d.ws_url) throw new Error("LiveAvatar không trả đủ thông tin kết nối (avatar này có thể không hỗ trợ chế độ LITE)");
+      console.log(`[Avatar] LiveAvatar ${sandbox ? "Sandbox" : avatarId}`);
+      return sendJson(res, 200, { provider: "liveavatar", sessionToken: token, sessionId: t.data.session_id, livekitUrl: d.livekit_url, livekitToken: d.livekit_client_token, wsUrl: d.ws_url, maxSeconds: sandbox ? 60 : maxSeconds });
+    }
+    if (!simliKey()) return sendJson(res, 500, { error: "missing_api_key", message: "Chưa có SIMLI_API_KEY trên máy chủ." });
+    const faceId = UUID.test(b.faceId) ? b.faceId : SIMLI_FACE;
+    const j = await vendor("Simli", `${SIMLI_API}/compose/token`, {
+      method: "POST", headers: { "x-simli-api-key": simliKey(), "Content-Type": "application/json" },
+      body: JSON.stringify({ faceId, handleSilence: true, maxSessionLength: maxSeconds + 30, maxIdleTime: 120 }),
+    });
+    if (!j.session_token) throw new Error("Simli không trả mã phiên");
+    console.log(`[Avatar] Simli ${faceId}`);
+    return sendJson(res, 200, { provider: "simli", sessionToken: j.session_token, maxSeconds });
+  } catch (err) {
+    console.error("[Avatar]", err.message);
+    const auth = err.status === 401 || err.status === 403;
+    return sendJson(res, 502, { error: "avatar_error", message: auth ? `${err.message}. API key của nhà cung cấp avatar trên máy chủ không đúng hoặc đã hết hạn.` : err.message });
+  }
+}
+
+async function handleAvatarStop(req, res) {
+  const b = await avatarRequest(req, res);
+  if (!b) return;
+  if (typeof b.sessionToken === "string" && b.sessionToken.length < 4000) {
+    await vendor("LiveAvatar", `${LIVEAVATAR_API}/v1/sessions/stop`, {
+      method: "POST", headers: { Authorization: "Bearer " + b.sessionToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: b.sessionId, reason: "USER_CLOSED" }),
+    }).catch((e) => console.warn("[Avatar] Dừng phiên LiveAvatar:", e.message));
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+let liveAvatarList = { at: 0, data: null };
+async function handleAvatarList(req, res) {
+  if (!accessOk(req)) return sendJson(res, 403, { error: "bad_code" });
+  if (!liveAvatarKey()) return sendJson(res, 200, { avatars: [] });
+  try {
+    if (!liveAvatarList.data || Date.now() - liveAvatarList.at > 600_000) {
+      const j = await vendor("LiveAvatar", `${LIVEAVATAR_API}/v1/avatars/public?page_size=100`, { headers: { "X-API-KEY": liveAvatarKey() } });
+      const list = ((j.data || {}).results || []).filter((a) => a.status === "ACTIVE" && !a.is_expired);
+      liveAvatarList = { at: Date.now(), data: list.map((a) => ({ id: a.id, name: a.name })) };
+    }
+    sendJson(res, 200, { avatars: liveAvatarList.data });
+  } catch (err) {
+    sendJson(res, 502, { error: "avatar_error", message: err.message });
+  }
+}
+
 function handleConfig(req, res) {
   const cfg = config();
   sendJson(res, 200, {
@@ -455,6 +549,8 @@ function handleConfig(req, res) {
     hasApiKey: Boolean(cfg.apiKey),
     hasVoiceKey: Boolean(voice.elevenKey()),
     hasClaudeKey: Boolean(voice.claudeKey()),
+    hasSimliKey: Boolean(simliKey()),
+    hasLiveAvatarKey: Boolean(liveAvatarKey()),
     personaName: cfg.personaName,
     languages: { vi: true, en: true }, // giọng được tự chọn nếu chưa đặt ID
   });
@@ -474,7 +570,7 @@ const MIME = {
 
 function serveStatic(req, res) {
   const urlPath = decodeURIComponent(new URL(req.url, "http://x").pathname);
-  const rel = urlPath === "/" ? "index.html" : urlPath === "/voice" ? "voice.html" : urlPath.replace(/^\/+/, "");
+  const rel = urlPath === "/" ? "index.html" : urlPath === "/voice" ? "voice.html" : urlPath === "/avatar" ? "avatar.html" : urlPath.replace(/^\/+/, "");
   const file = path.normalize(path.join(PUBLIC_DIR, rel));
   if (!file.startsWith(PUBLIC_DIR)) {
     res.writeHead(403);
@@ -503,6 +599,9 @@ async function handleRequest(req, res, { serveFiles = true } = {}) {
     if (pathname === "/api/voice-warm" && req.method === "POST") return await handleVoiceWarm(req, res);
     if (pathname === "/api/voice-metric" && req.method === "POST") return await handleVoiceMetric(req, res);
     if (pathname === "/api/voice-turn" && req.method === "POST") return await handleVoiceTurn(req, res);
+    if (pathname === "/api/avatar-session" && req.method === "POST") return await handleAvatarSession(req, res);
+    if (pathname === "/api/avatar-stop" && req.method === "POST") return await handleAvatarStop(req, res);
+    if (pathname === "/api/avatar-list" && req.method === "GET") return await handleAvatarList(req, res);
     if (pathname === "/api/voice-diag" && req.method === "GET") {
       if (!accessOk(req) && url.searchParams.get("code") !== process.env.ACCESS_CODE) return sendJson(res, 403, { error: "bad_code" });
       if (overTurnLimit()) return sendJson(res, 429, { error: "too_many" });

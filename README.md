@@ -125,6 +125,17 @@ Trang web do Cloudflare phục vụ thẳng, còn `/api/...` chạy trong một 
 
 Xem log: `npx wrangler@4 tail`. Gỡ hẳn: `npx wrangler@4 delete`.
 
+## 5d. Trang có avatar nhép môi: Simli hoặc LiveAvatar (`/avatar`)
+
+Cùng đường giọng nói với trang `/voice` (ElevenLabs nghe và đọc, Claude trả lời, đều chạy trên máy chủ), chỉ thêm avatar nhép môi theo tiếng. Người dùng không phải nhập API key nào: máy chủ giữ key và chỉ đưa cho trình duyệt mã phiên dùng một lần.
+
+1. Thêm vào `.env.cloudflare` (hoặc `.env` khi chạy trên máy) một hoặc cả hai dòng: `SIMLI_API_KEY=...`, `LIVEAVATAR_API_KEY=...`
+2. Deploy lại: `npx wrangler@4 deploy --secrets-file .env.cloudflare`
+   (hoặc thêm từng key: `npx wrangler@4 secret put SIMLI_API_KEY`)
+3. Mở `https://<địa chỉ app>/avatar?code=<mã>`
+
+Nếu AI không trả lời hoặc chậm: mở mục **Nhật ký chẩn đoán** ở cuối trang, bấm **Sao chép nhật ký** và gửi cho người hỗ trợ. Ô **Độ trễ** cho biết lượt vừa rồi chậm ở khâu nào (ElevenLabs nghe, Claude, ElevenLabs đọc, mạng và avatar).
+
 ## 6. Tùy chỉnh
 
 | Muốn đổi | Sửa ở đâu |
